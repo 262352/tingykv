@@ -14,6 +14,8 @@
 package schedulers
 
 import (
+	"fmt"
+    "sort"
 	"github.com/pingcap-incubator/tinykv/scheduler/server/core"
 	"github.com/pingcap-incubator/tinykv/scheduler/server/schedule"
 	"github.com/pingcap-incubator/tinykv/scheduler/server/schedule/operator"
@@ -76,7 +78,70 @@ func (s *balanceRegionScheduler) IsScheduleAllowed(cluster opt.Cluster) bool {
 }
 
 func (s *balanceRegionScheduler) Schedule(cluster opt.Cluster) *operator.Operator {
-	// Your Code Here (3C).
+	stores := make([]*core.StoreInfo, 0)
+	for _, store := range cluster.GetStores() {
+		// 适合被移动的 store 需要满足停机时间不超过 MaxStoreDownTime
+		if store.IsUp() && store.DownTime() < cluster.GetMaxStoreDownTime() {
+			stores = append(stores, store)
+		}
+	}
+	if len(stores) < 2 {
+		return nil
+	}
+	// 2. 按 RegionSize 升序排序
+	sort.Slice(stores, func(i, j int) bool {
+		return stores[i].GetRegionSize() < stores[j].GetRegionSize()
+	})
 
-	return nil
+	var fromStore, toStore *core.StoreInfo
+	var region *core.RegionInfo
+	// 从 RegionSize 最大的 store 开始找待移动的 region
+	for i := len(stores) - 1; i >= 0; i-- {
+		var regions core.RegionsContainer
+		cluster.GetPendingRegionsWithLock(stores[i].GetID(), func(rc core.RegionsContainer) { regions = rc })
+		region = regions.RandomRegion(nil, nil)
+		if region != nil {
+			fromStore = stores[i]
+			break
+		}
+		cluster.GetFollowersWithLock(stores[i].GetID(), func(rc core.RegionsContainer) { regions = rc })
+		region = regions.RandomRegion(nil, nil)
+		if region != nil {
+			fromStore = stores[i]
+			break
+		}
+		cluster.GetLeadersWithLock(stores[i].GetID(), func(rc core.RegionsContainer) { regions = rc })
+		region = regions.RandomRegion(nil, nil)
+		if region != nil {
+			fromStore = stores[i]
+			break
+		}
+	}
+	if region == nil {
+		return nil
+	}
+	// 3. 判断目标 region 的 store 数量，如果小于 cluster.GetMaxReplicas 直接放弃本次操作
+	storeIds := region.GetStoreIds()
+	if len(storeIds) < cluster.GetMaxReplicas() {
+		return nil
+	}
+	// 4. 再次从 suitableStores 里面找到一个目标 store，目标 store 不能在原来的 region 里面
+	for i := 0; i < len(stores); i++ {
+		if _, ok := storeIds[stores[i].GetID()]; !ok {
+			toStore = stores[i]
+			break
+		}
+	}
+	if toStore == nil {
+		return nil
+	}
+	// 5. 判断两个 store 的 region size 差值是否小于 2*ApproximateSize，是的话放弃 region 移动
+	if fromStore.GetRegionSize()-toStore.GetRegionSize() < region.GetApproximateSize() {
+		return nil
+	}
+	// 6. 创建 CreateMovePeerOperator 操作并返回
+	newPeer, _ := cluster.AllocPeer(toStore.GetID())
+	desc := fmt.Sprintf("move-from-%d-to-%d", fromStore.GetID(), toStore.GetID())
+	op, _ := operator.CreateMovePeerOperator(desc, cluster, region, operator.OpBalance, fromStore.GetID(), toStore.GetID(), newPeer.GetId())
+	return op
 }

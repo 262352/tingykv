@@ -278,9 +278,54 @@ func (c *RaftCluster) handleStoreHeartbeat(stats *schedulerpb.StoreStats) error 
 
 // processRegionHeartbeat updates the region information.
 func (c *RaftCluster) processRegionHeartbeat(region *core.RegionInfo) error {
-	// Your Code Here (3C).
+    epoch := region.GetRegionEpoch()
+    conf, ver := epoch.ConfVer, epoch.Version
+    regionID := region.GetID()
 
-	return nil
+    // 检查是否存在相同 ID 的 Region
+    existing := c.core.GetRegion(regionID)
+    isNew := false
+
+    if existing != nil {
+        existingConf := existing.GetMeta().RegionEpoch.ConfVer
+        existingVer := existing.GetMeta().RegionEpoch.Version
+        if existingConf > conf || existingVer > ver {
+            // 本地已存在更新版本，心跳过时，不更新
+            isNew = false
+        } else if existingConf < conf || existingVer < ver {
+            // 心跳版本更新，需要更新
+            isNew = true
+        } else {
+            // 版本完全相等，无需更新
+            isNew = false
+        }
+    } else {
+        // 没有相同 ID 的 Region，检查重叠 Region
+        overlaps := c.ScanRegions(region.GetStartKey(), region.GetEndKey(), -1)
+        var maxConf, maxVer uint64 = 0, 0
+        for _, reg := range overlaps {
+            // 排除自身（通常 ScanRegions 不会返回自身，但为了安全）
+            if reg.GetID() == regionID {
+                continue
+            }
+            if reg.GetRegionEpoch().ConfVer > maxConf {
+                maxConf = reg.GetRegionEpoch().ConfVer
+            }
+            if reg.GetRegionEpoch().Version > maxVer {
+                maxVer = reg.GetRegionEpoch().Version
+            }
+        }
+        // 心跳的 epoch 必须大于等于所有重叠 Region 的 epoch，才是最新的
+        isNew = (conf >= maxConf && ver >= maxVer)
+    }
+
+    if isNew {
+        c.putRegion(region)
+        for storeID := range region.GetStoreIds() {
+            c.updateStoreStatusLocked(storeID)
+        }
+    }
+    return nil
 }
 
 func (c *RaftCluster) updateStoreStatusLocked(id uint64) {

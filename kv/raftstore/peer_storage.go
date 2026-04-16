@@ -304,14 +304,9 @@ func ClearMeta(engines *engine_util.Engines, kvWB, raftWB *engine_util.WriteBatc
 	return nil
 }
 
-// Append the given entries to the raft log and update ps.raftState also delete log entries that will
-// never be committed
-func (ps *PeerStorage) Append(entries []eraftpb.Entry, raftWB *engine_util.WriteBatch) error {
-	// Your Code Here (2B).
-	return nil
-}
-
 // Apply the peer with given snapshot
+// 应用一个快照之后 RaftLog 里面只包含了快照中的日志，并且快照中的数据都是已经被应用了的
+
 func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_util.WriteBatch, raftWB *engine_util.WriteBatch) (*ApplySnapResult, error) {
 	log.Infof("%v begin to apply snapshot", ps.Tag)
 	snapData := new(rspb.RaftSnapshotData)
@@ -322,17 +317,51 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 	// Hint: things need to do here including: update peer storage state like raftState and applyState, etc,
 	// and send RegionTaskApply task to region worker through ps.regionSched, also remember call ps.clearMeta
 	// and ps.clearExtraData to delete stale data
+	//提示：这里需要做的事情包括：更新对等存储状态，如raftState和applyState等，
+	//并通过ps.regionSched将RegionTaskApply任务发送给区域工作者，还请记住调用ps.clearMeta
+	//和ps.clearExtraData删除过时数据
 	// Your Code Here (2C).
-	return nil, nil
+
+	// 1. 删除过时数据
+	if ps.isInitialized() {
+		ps.clearMeta(kvWB, raftWB)
+		ps.clearExtraData(snapData.Region)
+	}
+	// 2. 更新 peer_storage 的内存状态，包括：
+	// (1). RaftLocalState: 已经「持久化」到DB的最后一条日志设置为快照的最后一条日志
+	// (2). RaftApplyState: 「applied」和「truncated」日志设置为快照的最后一条日志
+	// (3). snapState: SnapState_Applying
+	ps.raftState.LastIndex, ps.raftState.LastTerm = snapshot.Metadata.Index, snapshot.Metadata.Term
+	ps.applyState.AppliedIndex = snapshot.Metadata.Index
+	ps.applyState.TruncatedState.Index, ps.applyState.TruncatedState.Term = snapshot.Metadata.Index, snapshot.Metadata.Term
+	ps.snapState.StateType = snap.SnapState_Applying
+	if err:=raftWB.SetMeta(meta.RaftStateKey(ps.region.Id),ps.raftState);err!=nil {
+		log.Panic(err)
+	}
+	if err := kvWB.SetMeta(meta.ApplyStateKey(ps.region.Id), ps.applyState); err != nil {
+		log.Panic(err)
+	}
+	
+	// 3. 发送 runner.RegionTaskApply 任务给 region worker，并等待处理完毕
+	ch := make(chan bool, 1)
+	ps.regionSched <- &runner.RegionTaskApply{
+		RegionId: ps.region.Id,
+		Notifier: ch,
+		SnapMeta: snapshot.Metadata,
+		StartKey: snapData.Region.GetStartKey(),
+		EndKey:   snapData.Region.GetEndKey(),
+	}
+	<-ch
+	log.Infof("%v end to apply snapshot, metaDataIndex %v, truncatedStateIndex %v", ps.Tag, snapshot.Metadata.Index, ps.applyState.TruncatedState.Index)
+	result := &ApplySnapResult{PrevRegion: ps.region, Region: snapData.Region}
+	meta.WriteRegionState(kvWB, snapData.Region, rspb.PeerState_Normal)
+	return result, nil
 }
+
+
 
 // Save memory states to disk.
 // Do not modify ready in this function, this is a requirement to advance the ready object properly later.
-func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, error) {
-	// Hint: you may call `Append()` and `ApplySnapshot()` in this function
-	// Your Code Here (2B/2C).
-	return nil, nil
-}
 
 func (ps *PeerStorage) ClearData() {
 	ps.clearRange(ps.region.GetId(), ps.region.GetStartKey(), ps.region.GetEndKey())
@@ -344,4 +373,88 @@ func (ps *PeerStorage) clearRange(regionID uint64, start, end []byte) {
 		StartKey: start,
 		EndKey:   end,
 	}
+}
+// SaveReadyState saves the ready state to storage.
+// SaveReadyState saves the ready state to storage.
+func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, error) {
+    kvWB := new(engine_util.WriteBatch)
+    raftWB := new(engine_util.WriteBatch)
+
+    // 1. 更新 HardState 到内存中的 raftState
+    if !raft.IsEmptyHardState(ready.HardState) {
+        ps.raftState.HardState = &ready.HardState
+    }
+
+    // 2. 处理 Entries（包括冲突检测和追加）
+    if len(ready.Entries) > 0 {
+        if err := ps.Append(ready.Entries, raftWB); err != nil {
+            return nil, err
+        }
+    } else {
+        // 即使没有 entries，如果 HardState 有变化，也需要持久化 raftState
+        if !raft.IsEmptyHardState(ready.HardState) {
+            if err := raftWB.SetMeta(meta.RaftStateKey(ps.region.Id), ps.raftState); err != nil {
+                return nil, err
+            }
+        }
+    }
+
+    // 3. 处理 Snapshot
+    var result *ApplySnapResult
+    if !raft.IsEmptySnap(&ready.Snapshot) {
+        var err error
+        result, err = ps.ApplySnapshot(&ready.Snapshot, kvWB, raftWB)
+        if err != nil {
+            return nil, err
+        }
+    }
+
+    // 4. 写入两个数据库
+    if err := raftWB.WriteToDB(ps.Engines.Raft); err != nil {
+        return nil, err
+    }
+    if err := kvWB.WriteToDB(ps.Engines.Kv); err != nil {
+        return nil, err
+    }
+
+    return result, nil
+}
+
+// Append appends the given entries to the raft log and updates ps.raftState.
+// It also handles log conflicts by deleting entries with the same index but different term.
+// Append the given entries to the raft log and update ps.raftState also delete log entries that will
+// never be committed
+// 负责将 Ready 中的 entries 持久化到 raftDB 中去，然后更新 RaftLoaclState 的状态。同时，如果底层存储有冲突条目，则将其删除。
+// 将给定的条目附加到raft日志并更新ps.raftState，同时删除永远不会提交的日志条目
+func (ps *PeerStorage) Append(entries []eraftpb.Entry, raftWB *engine_util.WriteBatch) error {
+	// Your Code Here (2B).
+	if len(entries) == 0 {
+		return nil
+	}
+
+	first, _ := ps.FirstIndex()
+	last := entries[len(entries)-1].Index
+
+	// shortcut if there is no new entry.
+	if last < first {
+		return nil
+	}
+	// truncate compacted entries
+	if first > entries[0].Index {
+		entries = entries[first-entries[0].Index:]
+	}
+
+	regionId := ps.region.GetId()
+	for _, entry := range entries {
+		raftWB.SetMeta(meta.RaftLogKey(regionId, entry.Index), &entry)
+	}
+	prevLast, _ := ps.LastIndex()
+	if prevLast > last {
+		for i := last + 1; i <= prevLast; i++ {
+			raftWB.DeleteMeta(meta.RaftLogKey(regionId, i))
+		}
+	}
+	ps.raftState.LastIndex = last
+	ps.raftState.LastTerm = entries[len(entries)-1].Term
+	return nil
 }
